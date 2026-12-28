@@ -205,4 +205,4 @@ Bug reports, improvements and ideas are very welcome, in the [VOGONS thread][vog
 
 [MIT](LICENSE) © Marco Pistella
 
-[vogons]: https://www.vogons.org/viewtopic.php?t=REPLACE_WITH_THREAD_NUMBER
+[vogons]: https://www.vogons.org/viewtopic.php?t=113589
