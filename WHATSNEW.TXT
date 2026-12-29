@@ -1,0 +1,38 @@
+SNEDID - SetNvidiaEDID - What's new
+===================================
+
+
+V10 - 2026-12-29
+----------------
+
+Changed
+
+  * Without #ID, set, raw and cea work on the monitor that is on screen (the
+    first record whose "Screen" line names a head) instead of the first record
+    with an EDID. If no monitor is known to be on screen, the first EDID record
+    is used, as before.
+  * In a VBIOS fallback, the head is given to a record changed by SNEDID, if
+    there is one, so that show and the next command point to the monitor that
+    rejected its new timing.
+
+Added
+
+  * show prints the "Used" row (the timing the head is generating) for every
+    monitor on screen, not only in fallback. set, raw and cea print it too, in
+    the record shown before writing.
+  * set, raw and cea without #ID print a note when another monitor could be the
+    one on screen.
+  * SNEDID.TXT, the full documentation.
+
+Known limits
+
+  * Heads are matched to monitors by timing, so two monitors running the same
+    timing cannot be told apart. Likewise, when a monitor rejects its new
+    timing and the native timing of another one equals the fallback (usually
+    1280x1024@60), the head is given to the latter. Use #ID in these cases.
+
+
+V9 - 2026-12-28
+---------------
+
+  * First version published on GitHub.

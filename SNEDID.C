@@ -1,4 +1,4 @@
-/* SNEDID.C - SNEDID V9, SetNvidiaEDID: modifies the cached EDID of an Nvidia G80+ card.
+/* SNEDID.C - SNEDID V10, SetNvidiaEDID: modifies the cached EDID of an Nvidia G80+ card.
  *
  * The VBIOS keeps a copy of each monitor's EDID in the "KDASHARE" heap, inside the card's
  * PRAMIN window (registers 700000h-7FFFFFh), and takes the native timing from it.
@@ -8,7 +8,7 @@
  * Usage:
  *   SNEDID show                          every monitor record and its backup
  *   SNEDID reset [#ID]                   restores all the backups, or only record #ID
- *   SNEDID set=[#ID,]X,Y,F[,B][,force]   record #ID, or the first one with an EDID
+ *   SNEDID set=[#ID,]X,Y,F[,B][,force]   record #ID, or the monitor on screen
  *   SNEDID raw=[#ID,]<36 hex digits>[,force]
  *   SNEDID cea=[#ID,]off|on             remove the CEA extension, or add a minimal one
  *
@@ -17,6 +17,11 @@
  *   B      percentage of the original blanking times to keep (default 100)
  *   raw    the 18 bytes of the DTD, in memory order
  *   force  write without checking that the monitor supports the timing
+ *
+ * Without #ID, set, raw and cea work on the monitor on screen: the first record that a head
+ * shows (the Screen line of show), or the first with an EDID if none is known to be. Heads
+ * are matched to records by timing, so two monitors with the same timing cannot be told
+ * apart: SNEDID says so, and #ID picks the other one.
  *
  * set keeps the blanking times of the monitor's own DTD and the proportions between
  * front porch, sync and back porch (centering). Before the first change of a record its
@@ -30,7 +35,8 @@
  *
  * Above a clock limit that depends on card and connector the VBIOS discards the DTD (often
  * for 1280x1024@60). show reads the timing each head is really generating (PDISPLAY,
- * register layout as in nouveau, G80 to Blackwell) and says whether the DTD is used.
+ * register layout as in nouveau, G80 to Blackwell), prints it in the Used row of the
+ * monitor shown by that head and says whether the DTD is used.
  * The VBIOS is named after its INT 10h entry point (C000:xxxx), also shown by show.
  *
  * KDASHARE header: +08h version, +0Ch used size, +10h first record, +1Ch record count.
@@ -1114,8 +1120,18 @@ static int head_of(unsigned long id)
     return -1;
 }
 
+/* the cached EDID of t differs from the original one in its backup: changed by SNEDID */
+static int changed(const struct target *t)
+{
+    static unsigned char e[256], o[256];
+
+    read_edid(t, e);
+    return get_backup(t, e, o) != BK_NONE && memcmp(e, o, t->len) != 0;
+}
+
 /* gives the heads to the records: first the ones showing a cached DTD, then an original
- * one (backup); a record left without takes a head showing something else (fallback) */
+ * one (backup); a head showing something else (fallback) goes to a record changed by
+ * SNEDID, whose new DTD is the likely cause, or else to the first one left without */
 static void scan_heads(void)
 {
     static unsigned char e[256], o[256];
@@ -1131,20 +1147,22 @@ static void scan_heads(void)
             hstate[nheads] = H_FREE;
             nheads++;
         }
-    for (pass = H_CURRENT; pass <= H_FALLBACK; pass++)
+    for (pass = 0; pass < 4; pass++)    /* cached DTD, original DTD, fallback: changed, any */
         for (i = find_edid(0, 0, 0, &t); i >= 0; i = find_edid(i + 1, 0, 0, &t)) {
             if (head_of(t.id) >= 0)
                 continue;
             read_edid(&t, e);
-            if (pass == H_ORIGINAL && get_backup(&t, e, o) == BK_NONE)
+            if (pass == 1 && get_backup(&t, e, o) == BK_NONE)
+                continue;
+            if (pass == 2 && !changed(&t))
                 continue;
             for (k = 0; k < nheads; k++) {
                 if (hstate[k] != H_FREE)
                     continue;
-                ok = pass == H_CURRENT ? edid_has(&heads[k], e, t.len) :
-                     pass == H_ORIGINAL ? edid_has(&heads[k], o, t.len) : 1;
+                ok = pass == 0 ? edid_has(&heads[k], e, t.len) :
+                     pass == 1 ? edid_has(&heads[k], o, t.len) : 1;
                 if (ok) {
-                    hstate[k] = pass;
+                    hstate[k] = pass == 0 ? H_CURRENT : pass == 1 ? H_ORIGINAL : H_FALLBACK;
                     hrec[k] = t.id;
                     break;
                 }
@@ -1204,7 +1222,8 @@ static const char *cea_state(const unsigned char *cur, const unsigned char *orig
     return was ? "removed by SNEDID" : "not present";
 }
 
-/* one monitor: name, addresses, backup, screen and DTDs; cur[256] receives its EDID */
+/* one monitor: name, addresses, backup, screen, DTDs and, if a head shows it, the timing
+ * in use; cur[256] receives its EDID */
 static void print_record(const struct target *t, unsigned char *cur)
 {
     static unsigned char orig[256];
@@ -1239,7 +1258,7 @@ static void print_record(const struct target *t, unsigned char *cur)
     else
         printf("Screen: VBIOS fallback, the DTD is not used: head %u runs Used\n", hnum[k]);
     dtd_table(cur, t->len);
-    if (k >= 0 && hstate[k] == H_FALLBACK)
+    if (k >= 0)
         head_row("Used", &heads[k]);
 }
 
@@ -1256,6 +1275,41 @@ static int show_all(unsigned char *cur)
     if (n == 0)
         puts("EDID record: Not found");
     return n ? 0 : 1;
+}
+
+/* the record set, raw and cea work on: #ID if given; otherwise the first one whose monitor
+ * is on screen, or the first with an EDID if none is known to be; < 0 if not found */
+static int find_target(const struct command *c, struct target *t)
+{
+    int i;
+
+    if (!c->has_id)
+        for (i = find_edid(0, 0, 0, t); i >= 0; i = find_edid(i + 1, 0, 0, t))
+            if (head_of(t->id) >= 0)
+                return i;
+    return find_edid(0, c->has_id, c->id, t);
+}
+
+/* without #ID: warns if the monitor on screen may be another one than t, that is one with
+ * no head of its own that is changed by SNEDID or cannot be told apart from t */
+static void warn_guess(const struct target *t)
+{
+    static unsigned char e[256], o[256];
+    struct target s;
+    int i, k = head_of(t->id), t_changed = changed(t);
+
+    for (i = find_edid(0, 0, 0, &s); i >= 0; i = find_edid(i + 1, 0, 0, &s)) {
+        if (s.id == t->id || head_of(s.id) >= 0)
+            continue;
+        read_edid(&s, e);
+        if (k < 0 || (hstate[k] == H_FALLBACK && !t_changed) || changed(&s) ||
+            edid_has(&heads[k], e, s.len) ||
+            (get_backup(&s, e, o) != BK_NONE && edid_has(&heads[k], o, s.len))) {
+            printf("Note: the monitor on screen may be #%02lX, not #%02lX (to choose, add #ID)\n",
+                   s.id, t->id);
+            return;
+        }
+    }
 }
 
 /* creates the backup of cur unless there is one already; 0 if it cannot */
@@ -1611,7 +1665,7 @@ int main(int argc, char **argv)
     int r, bar;
 
     set_sav_path(argv[0]);
-    puts("SNEDID V9 - SetNvidiaEDID: modifies the cached EDID of Nvidia G80+ cards");
+    puts("SNEDID V10 - SetNvidiaEDID: modifies the cached EDID of Nvidia G80+ cards");
     if (!parse_args(argc, argv, &c)) {
         puts("Usage: SNEDID show\n"
              "       SNEDID reset [#ID]\n"
@@ -1622,7 +1676,7 @@ int main(int argc, char **argv)
              "  X,Y,F  resolution and refresh rate in Hz (e.g. 1440,900,59.94)\n"
              "  B      % of the original blanking times to keep (default 100)\n"
              "  force  write without checking the monitor limits\n"
-             "Without #ID, set/raw use the first EDID record; reset restores all backups\n"
+             "Without #ID, set/raw/cea use the monitor on screen; reset restores all backups\n"
              "SNEDID.SAV (backup when KDASHARE is full) stays in the program's folder");
         return 1;
     }
@@ -1674,10 +1728,12 @@ int main(int argc, char **argv)
     if (c.op == OP_SHOW)
         return show_all(cur);
     puts("");
-    if (find_edid(0, c.has_id, c.id, &t) < 0) {
+    if (find_target(&c, &t) < 0) {
         puts("EDID record: Not found");
         return 1;
     }
     print_record(&t, cur);
+    if (!c.has_id)
+        warn_guess(&t);
     return c.op == OP_CEA ? change_cea(h, &c, &t, cur) : change(h, &c, &t, cur);
 }

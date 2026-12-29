@@ -1,0 +1,776 @@
+===============================================================================
+  SNEDID V10 - SetNvidiaEDID                                             (beta)
+  Changes the display timing that Nvidia G80 and newer cards use in DOS
+  Copyright (c) 2026 Marco Pistella - MIT License
+===============================================================================
+
+CONTENTS
+
+   1. What it solves
+   2. Features
+   3. Requirements
+   4. Files
+   5. Command line
+   6. Reading the output of SNEDID show
+   7. Messages
+   8. First test, safety and reporting
+   9. Pixel clock limits of the VBIOS
+  10. How it works
+  11. Structures and registers
+  12. Known limits
+  13. Building from source
+  14. Sources, latest version and discussion
+  15. Disclaimer, legal note and license
+
+
+1. WHAT IT SOLVES
+-----------------
+
+On Nvidia G80 and newer cards (GeForce 8 onwards) the video BIOS (VBIOS) reads
+the monitor's EDID at boot, keeps a copy of it in video memory and derives the
+native display timing from that copy. In DOS you therefore get the monitor's
+preferred timing, usually 60 Hz on an LCD, although many VGA games were made
+for 70 Hz.
+
+SNEDID edits that copy, so that the VBIOS uses your timing at the next mode
+change, within the pixel clock limits of section 9. Nothing is flashed: the
+change lives in video memory and disappears at reboot.
+
+It also helps when a monitor or an adapter reports an unsuitable EDID, and by
+removing or adding the CEA extension it should be able to move some VBIOS
+limits (section 9).
+
+
+2. FEATURES
+-----------
+
+  * Changes resolution, refresh rate and blanking of the native timing, or
+    writes the 18 bytes of a detailed timing descriptor (DTD) as they are.
+  * Builds the new timing keeping the blanking times and the centering of the
+    monitor's own one; the blanking can be scaled (B parameter).
+  * Checks the new timing against what the monitor says it supports.
+  * Saves the original EDID before the first change and restores it on demand.
+  * Removes the CEA extension of the cached EDID, or adds a minimal one.
+  * Handles several monitors; by default it works on the one on screen.
+  * Shows the timing each display head is really generating, and whether the
+    VBIOS uses your descriptor or has fallen back to another timing.
+  * A single 16-bit DOS program: no flashing, no driver, no TSR.
+
+
+3. REQUIREMENTS
+---------------
+
+  * Nvidia G80 or newer as the primary video card.
+  * Real-mode DOS (not a Windows DOS box), 386 or better.
+  * The screen timing is read up to Blackwell. Turing and Ampere VBIOS images
+    have the same KDASHARE header and I/O window, but SNEDID has not been run
+    on those cards yet.
+
+
+4. FILES
+--------
+
+  SNEDID.EXE    the program
+  SNEDID.C      source (Open Watcom)
+  SNEDID.TXT    this file
+  WHATSNEW.TXT  what changes in each version
+  README.md     project page
+  LICENSE       MIT license
+  PRAMIN.COM    dumps the 1 MB PRAMIN window, for bug reports
+  PRAMIN.ASM    source of PRAMIN.COM (TASM)
+
+  Created when needed:
+
+  SNEDID.SAV    backup of original EDIDs when KDASHARE is full; it is kept in
+                the folder of the program, not in the current one
+  PRAMIN.BIN    the dump written by PRAMIN.COM, in the current folder
+
+
+5. COMMAND LINE
+---------------
+
+  SNEDID show
+  SNEDID set=[#ID,]X,Y,F[,B][,force]
+  SNEDID raw=[#ID,]<36 hex digits>[,force]
+  SNEDID cea=[#ID,]off|on
+  SNEDID reset [#ID]
+
+Keywords are not case sensitive. set=, raw= and cea= take one argument without
+spaces. Without parameters SNEDID prints a short help.
+
+5.1 Commands
+
+  show    lists every monitor EDID kept by the VBIOS: name, addresses,
+          checksum, CEA state, backup, what the screen is using, the detailed
+          timings and, for a monitor on screen, the timing of its head.
+
+  set     builds a new timing and writes it into the cached EDID.
+
+  raw     writes the 18 bytes of a detailed timing descriptor, given in memory
+          order (36 hex digits, layout in 11.10).
+
+  cea     cea=off removes the CEA extension of the cached EDID; cea=on adds a
+          minimal CEA-861 revision 3 one (see 10.6).
+
+  reset   restores the original EDID and deletes the backup. Without #ID it
+          restores all the monitors that have a backup, with #ID only that
+          one. Note the space: SNEDID reset #C0
+
+5.2 Parameters
+
+  #ID     record of a monitor, in hex, always with the # (e.g. #C0): see show.
+  X, Y    resolution in pixels and lines, 8 to 4095.
+  F       refresh rate in Hz, 1 to 500, with up to 3 decimals (e.g. 59.94).
+  B       percentage of the original blanking times to keep, 10 to 400
+          (default 100). Less blanking means a lower pixel clock.
+  force   last item: write without checking the EDID checksum and the limits
+          of the monitor.
+
+5.3 Which monitor is changed
+
+Without #ID, set, raw and cea work on the monitor that is on screen: the first
+record whose "Screen" line in show names a head. If no head is known to show
+any monitor (timing not readable, no active head), the first EDID record is
+used. When another monitor could be the one on screen, SNEDID prints a note:
+#ID settles it (see 10.7).
+
+5.4 Examples (on a 1080p monitor whose own timing is 148.50 MHz, 60 Hz)
+
+  SNEDID set=1920,1080,50        120.30 MHz, 50.001 Hz
+  SNEDID set=1920,1080,70        179.56 MHz, above 165 MHz: see section 9
+  SNEDID set=1920,1080,70,60     164.40 MHz, 70.001 Hz, 60% of the blanking
+  SNEDID set=1440,900,59.94       90.86 MHz, 59.942 Hz
+  SNEDID set=#C0,1920,1080,50    only the monitor of record #C0
+  SNEDID cea=off                 removes the CEA extension
+  SNEDID reset                   restores everything
+
+  SNEDID raw=023A801871382D40582C450000000000001E
+                                 the standard CEA 1920x1080 at 60 Hz
+
+Change the video mode afterwards (for example MODE CO80, or start a game), then
+check with SNEDID show.
+
+5.5 Exit codes (ERRORLEVEL)
+
+  0   done. show: at least one monitor found. reset: at least one restored.
+  1   error or request refused; also after the short help.
+
+
+6. READING THE OUTPUT OF SNEDID SHOW
+------------------------------------
+
+Example:
+
+SNEDID V10 - SetNvidiaEDID: modifies the cached EDID of Nvidia G80+ cards
+
+GPU:      10DE:0A65 - PCI: 01:00:0 - I/O Base: E000 BAR5(24h)
+VBIOS:    entry point 17CB - I/O Base at C000:0200 -> E000 (match)
+KDASHARE: found at 7F8000h - records: 2 - first at +40h
+          Version: 1800h
+          Size:    8000h (32768 bytes)
+          Used:    170h (368 bytes)
+          Free:    7E90h (32400 bytes)
+
+==[ #C0  LCD 1080p ]===========================================================
+Record 7F8060h  EDID 7F8070h  Checksum Ok  CEA: present
+Backup: none
+Screen: head 0 uses this DTD
+DTD |Bandwidth |Res      |Total_res| HSync  |VSync|HFreq      |VFreq     |Flags
+----+----------+---------+---------+--------+-----+-----------+----------+-----
+Blk0|148.50 MHz|1920x1080|2200x1125|  +88/44| +4/5| 67.500 kHz| 60.000 Hz|1E
+CEA |148.50 MHz|1920x1080|2200x1125|  +88/44| +4/5| 67.500 kHz| 60.000 Hz|1E
+Used|148.50 MHz|1920x1080|2200x1125|  +88/44| +4/5| 67.500 kHz| 60.000 Hz|--
+
+6.1 First lines
+
+  GPU        vendor:device, PCI bus:device:function, I/O base of the register
+             window and the BAR that provides it.
+  VBIOS      entry point: offset of the INT 10h handler in segment C000h,
+             which identifies the VBIOS build ("not found" if neither INT 10h
+             nor INT 6Dh points into C000h, e.g. because of a TSR).
+             I/O Base at C000:xxxx: the value kept by the VBIOS itself, with
+             "match" or "mismatch".
+  KDASHARE   address of the heap, number of records, offset of the first one,
+             header version, size, used and free bytes.
+
+6.2 Lines of each monitor
+
+  ==[ ]      record ID and monitor name (or maker and product code).
+  Record     register addresses of the record and of the EDID in it.
+  Checksum   Ok or Fail (block 0 and CEA extension).
+  CEA        present, not present, added by SNEDID, removed by SNEDID.
+  Backup     none, in KDASHARE or in SNEDID.SAV; "(other monitor: ignored)" if
+             it belongs to another monitor.
+  Screen     one of:
+               head N uses this DTD
+               head N still uses the original DTD (change mode, or rejected)
+               VBIOS fallback, the DTD is not used: head N runs Used
+               not shown on any head
+               no active head found
+               head timing not readable on this GPU
+
+6.3 Columns of the table
+
+  DTD        Blk0 = descriptor of block 0, CEA = first one of the CEA
+             extension, Used = timing the head is generating (only for a
+             monitor on screen).
+  Bandwidth  pixel clock.
+  Res        active pixels x lines.
+  Total_res  totals, blanking included.
+  HSync      +front porch/sync width, in pixels.
+  VSync      +front porch/sync width, in lines.
+  HFreq      horizontal frequency.
+  VFreq      refresh rate (field rate if interlaced).
+  Flags      byte 17 of the descriptor, in hex (-- for Used).
+
+
+7. MESSAGES
+-----------
+
+7.1 Card and heap
+
+  GPU: Not present           no Nvidia display card found.
+  GPU: Not primary           the Nvidia card is not the primary adapter.
+  I/O Base: Not detected     the card has no I/O BAR with an address.
+  BAR5: no signature         the window does not answer as expected; SNEDID
+                             goes on without checking +04h.
+  BAR5: data port was off    it has been turned on, until reboot.
+  BAR5: cannot enable the data port
+  Heap KDASHARE: not found   no KDAS/HARE signature in PRAMIN.
+  Heap KDASHARE: Not validated
+                             the records do not add up to the used size.
+  EDID record: Not found     no record with an EDID (or with the given ID).
+
+7.2 set, raw and cea
+
+  Note: the monitor on screen may be #XX, not #YY (to choose, add #ID)
+  Error: block 0 has no DTD to take the blanking times from
+  Error: the original timing is interlaced
+  Error: the original timing is not valid
+  Error: refresh rate too high for the original blanking time
+  Error: resolution too high for the original blanking time
+  Error: ... out of the DTD limits
+      Limits of a DTD: active and blanking up to 4095; front porch and sync up
+      to 1023 (horizontal) and 63 (vertical); clock 0.01 to 655.35 MHz.
+  Not written: bad EDID checksum (add ,force to write anyway)
+  Not a valid timing: zero values or sync outside the blanking
+  Not supported: ...
+      Resolution, VFreq, HFreq or pixel clock beyond what the monitor
+      declares (see 10.5).
+  Not written: add ,force to write it anyway
+  Backup already present: not recreated
+  Backup saved in KDASHARE, record @ XXXXXXh
+  Backup saved in SNEDID.SAV (no room in KDASHARE)
+  Error: cannot save the backup, nothing written
+  Error: write verification failed (use reset)
+  New timing of #XX, written and verified:
+  Change the video mode, then SNEDID show: ...
+  Note: 165 MHz or more, some cards/connectors reject it and fall back.
+  Error: no room for a CEA extension in this EDID record
+  Note: replaces the block with tag XXh
+  Note: EDID revision raised to 1.3, needed for CEA
+  CEA extension of #XX added, written and verified:
+  CEA extension of #XX removed, written and verified:
+  CEA extension already present: nothing to do
+  CEA extension not present: nothing to do
+
+7.3 reset
+
+  #XX  name: restored from KDASHARE, backup deleted   (or from SNEDID.SAV)
+  Error: no backup found, nothing to reset
+  Error: no backup for record #XX, nothing to reset
+  Error: no backup of this monitor for record #XX
+  Error: record #XX not restored, backup kept
+  EDID record #XX: Not found
+  Warning: cannot update SNEDID.SAV
+
+
+8. FIRST TEST, SAFETY AND REPORTING
+-----------------------------------
+
+8.1 First test
+
+  1. Boot plain DOS with the Nvidia card as primary and run:
+
+       SNEDID show > SNEDID.LOG
+
+  2. Save your monitor's EDID: in X-VESA press F9 (EDID read) and save it.
+  3. Change only the refresh rate, keeping the native resolution, e.g.:
+
+       SNEDID set=1920,1080,50
+
+     (about 120 MHz, below every limit; if your monitor does not go below
+     56 Hz, use 56). Keep any other timing below the limit of your card: the
+     Bandwidth column shows the clock.
+  4. Change video mode (MODE CO80, or start a game), run SNEDID show again and
+     note: the "Screen" line and the "Used" row; what the monitor's OSD shows;
+     the frequencies measured by X-VESA (select a mode, press ENTER, then 4
+     "Detect scan timings").
+  5. If section 9 applies to your card, try also SNEDID cea=on or cea=off,
+     change the video mode and check with SNEDID show.
+  6. Undo with SNEDID reset, or just reboot.
+
+8.2 Safety
+
+  * Black screen or "out of range": type SNEDID reset and ENTER blindly, then
+    MODE CO80, or simply reboot.
+  * If SNEDID answers "Not supported", do not add ,force unless you know that
+    your monitor can take that timing. NEVER use force on a CRT.
+
+8.3 Reporting
+
+Post SNEDID.LOG in the VOGONS thread (section 14) with card model, monitor
+model, connector (VGA / TV / DVI-I / DVI-D / HDMI / DisplayPort) and any
+adapter in between.
+
+If something does not work (the refresh rate does not change although the
+clock is below the limit, KDASHARE is not found, anything odd), a memory dump
+is needed:
+
+  1. Run SNEDID show and note the I/O Base in the GPU line, e.g. E000. Always
+     run it first: if the register window is off, SNEDID turns it on,
+     PRAMIN.COM does not.
+  2. Without rebooting run PRAMIN.COM with exactly your value (a wrong one
+     writes to random I/O ports):
+
+       PRAMIN E000
+
+  3. It creates PRAMIN.BIN (1 MB) in the current folder, overwriting an
+     existing one: rename it before running it again.
+  4. Zip it and send a download link by private message on VOGONS, with
+     SNEDID.LOG. Do not post it publicly: it contains your monitor's serial
+     number and may contain parts of the video BIOS.
+
+A second dump taken right after a clean boot, before any set, makes comparing
+much easier.
+
+PRAMIN.COM takes the I/O base in hex (E000, E000h or 0E000h), not zero and
+16-byte aligned. Errorlevel: 0 OK, 1 missing or invalid parameter, 2 cannot
+create the file, 3 write error or disk full, 4 error while closing the file.
+
+
+9. PIXEL CLOCK LIMITS OF THE VBIOS
+----------------------------------
+
+Each VBIOS has a maximum pixel clock for each connection; a timing above it is
+discarded, usually in favour of 1280x1024@60. These are the limits found by
+reverse engineering, in MHz. The code after the card name is the VBIOS entry
+point that SNEDID show prints.
+
+  VBIOS          Connection                    With CEA    EDID only
+  -------------  ----------------------------  ----------  ----------
+  8400GS_1A42    DVI-I digital, single link        165.00      165.00
+  8400GS_1A42    VGA / DVI-I analog                165.00      165.00
+  GT210_17CB     HDMI                              225.00      165.00
+  GT210_17CB     DVI-I digital, dual link          225.00      330.00
+  GT210_17CB     VGA / DVI-I analog                400.00      400.00
+  GT550_17E9     HDMI                              225.00      165.00
+  GT550_17E9     DVI-I digital, dual link          225.00      330.00
+  GT550_17E9     VGA / DVI-I analog                400.00      400.00
+  GT740_1A76     HDMI                              164.99      164.99
+  GT740_1A76     DVI-D, dual link                  164.99      329.99
+  GT740_1A76     VGA                               400.00      400.00
+  GT1030_17DC    HDMI                              164.99      164.99
+  GT1030_17DC    DVI-D, single link                164.99      164.99
+  GT1050_17EA    HDMI                              164.99      164.99
+  GT1050_17EA    DVI-D, dual link                  164.99      329.99
+  GT1050_17EA    native DisplayPort             see below   see below
+  GT1050_17EA    DP++ with HDMI/DVI adapter        164.99      164.99
+
+  * "With CEA" means EDID 1.3 or later with a CEA-861 revision 3 extension in
+    KDASHARE. The maximum TMDS clock declared in the HDMI blocks (VSDB,
+    HF-VSDB) does not change the limit.
+  * DVI dual link: the 330 MHz need a dual-link monitor, because without CEA,
+    from 165 MHz up, the VBIOS turns on the second link.
+  * DisplayPort at 8 bits per colour: 4 lanes allow 216 MHz at 1.62 Gbps,
+    360 MHz at 2.7 Gbps and at least 655.35 MHz (the DTD maximum) from
+    5.4 Gbps up; 2 lanes allow 108, 180, 360 and 540 MHz at 1.62, 2.7, 5.4
+    and 8.1 Gbps. There is also a check on the minimum horizontal blanking.
+  * The 8400 GS on digital DVI also accepts only refresh rates from 50 to
+    about 80 Hz.
+  * The GT 740 on HDMI has a CEA bug: it reads offset 00h instead of 80h, so
+    the extension never reaches KDASHARE. GT 210, GT 550, GT 1030 and GT 1050
+    read it correctly.
+
+To go beyond 165 MHz on a 1080p monitor, use HDMI on a GT 210 or GT 550 (up to
+225 MHz, with CEA) or DisplayPort on a GT 1050. On the HDMI of the GT 740,
+GT 1030 and GT 1050 the only way is less blanking (B parameter, or raw).
+
+Since the VBIOS looks at the cached EDID, SNEDID should also be able to move
+these limits: cea=on on the HDMI of a GT 210 or GT 550 whose CEA extension is
+missing (165 to 225 MHz), cea=off on dual-link DVI (up to about 330 MHz on
+GT 210, GT 550, GT 740 and GT 1050). Change the video mode afterwards; reset
+restores the original EDID.
+
+
+10. HOW IT WORKS
+----------------
+
+10.1 Overview
+
+  1. Find the primary Nvidia card on the PCI bus and the I/O BAR of its
+     register window.
+  2. Open the window and find the KDASHARE heap in PRAMIN.
+  3. Read and validate the heap records, load SNEDID.SAV.
+  4. Read the timing of each display head and match it to the EDID records
+     (not needed by reset).
+  5. Show, or build and write the new timing, or restore the backups.
+
+10.2 Finding the card
+
+PCI configuration mechanism #1 (ports 0CF8h/0CFCh): every bus, device and
+function is scanned for vendor 10DEh with class 03h. To find out whether it is
+the primary adapter, SNEDID disables its I/O space, reads the VGA PEL mask
+(port 3C6h), writes it back XOR FFh and reads it again: if the value does not
+change, no other card answers, so this one is the primary. Mask and command
+register are then restored; interrupts are disabled meanwhile.
+
+The I/O BAR is BAR5 (PCI offset 24h) or, failing that, the first one among BAR0
+to BAR4, skipping the upper halves of 64-bit memory BARs.
+
+10.3 The register window
+
+Registers are reached from real mode through the I/O BAR: the address of a
+BAR0 register goes to BAR+08h, the 32-bit data is read or written at BAR+0Ch
+(386 instructions, 66h prefix). SNEDID checks the signature at BAR+00h; if the
+ports are off (+04h reads FFFFFFFFh) it sets the master enable at +00h, then
+bit 0 of +04h. The data port stays on until reboot, so that PRAMIN.COM run
+afterwards reads real data.
+
+The VBIOS uses the same ports and keeps the I/O base in a variable in its C000h
+segment: SNEDID finds it through the code that uses it and shows it as a
+cross-check.
+
+10.4 The new timing (set)
+
+The reference is the descriptor of block 0 of the ORIGINAL EDID (taken from the
+backup, if there is one), so repeated changes do not add up.
+
+  * Vertical blanking: B% of the original vertical blanking TIME, converted to
+    lines at the new rate and rounded up; at least 3 lines.
+  * Horizontal blanking: B% of the original horizontal blanking TIME at the new
+    line time; the total is rounded up keeping the granularity of the original
+    one (8, 4, 2 or 1 pixels); at least 3 pixels.
+  * Pixel clock = total pixels x total lines x refresh, rounded to 10 kHz.
+  * Front porch and sync width keep their original share of the blanking
+    (centering), at least 1 each, with at least 1 of back porch.
+  * Image size, borders and flags are copied from the original descriptor.
+  * An interlaced original timing is refused.
+
+Fractions below 0.05 are ignored when rounding up. Because the blanking TIME is
+kept, a higher refresh rate needs more pixels of blanking: from the 148.50 MHz
+1080p timing, 70 Hz gives 179.56 MHz with B=100 and 164.40 MHz with B=60.
+
+10.5 Checks before writing (skipped by force)
+
+  * The checksums of the original EDID must be right.
+  * The timing must be valid: no zero values, sync inside the blanking.
+  * Some mode listed by the monitor must be at least as large as the new
+    resolution. Listed modes: established and standard timings, detailed
+    timings of block 0 and CEA, and the 720p, 1080p and 4K codes of the CEA
+    video block.
+  * With a range limits descriptor (FDh): refresh rate, horizontal frequency
+    and pixel clock within its limits. Without it: refresh rate within the
+    range of the listed timings; horizontal frequency and pixel clock not above
+    the highest of the detailed ones.
+  * If the CEA extension declares a maximum TMDS clock (HDMI VSDB or HF-VSDB),
+    the pixel clock must not exceed it.
+
+Refresh rate and horizontal frequency are accepted up to 0.5 Hz or kHz outside
+the limits, because the EDID limits are integers.
+
+10.6 What is written, and the backup
+
+set and raw write the 18-byte descriptor into block 0 (offset 36h) and, if
+there is a CEA extension with a detailed timing, over its first one; they
+update the checksums and read the EDID back to verify it.
+
+cea=off clears the extension count (byte 7Eh of block 0) and the extension
+block. cea=on writes a minimal CEA-861 revision 3 block (no data blocks, one
+detailed timing copied from block 0), sets byte 7Eh to 1 and, if needed, raises
+the EDID revision to 1.3.
+
+Before the first change of a record its original EDID is saved: in a "SNBK"
+record appended to KDASHARE, updating used size and record count, or, if it
+does not fit, in SNEDID.SAV. There is one backup for each monitor, used only if
+EDID offset, length and first 16 bytes (header, maker, product, serial number)
+match.
+
+reset writes the original EDID back and deletes the backup. In KDASHARE, if the
+last record of the heap is a SNEDID backup, it takes the freed place and the
+heap shrinks; otherwise the slot is only marked free, because the records of
+the VBIOS are never moved.
+
+10.7 What is on screen
+
+The display engine keeps the timing of each head in its armed state. SNEDID
+reads it (2 heads up to GF11x, 4 from GF119 on) and takes as active a head with
+a pixel clock of 1 to 1200 MHz and consistent values. Each record gets at most
+one head, in this order:
+
+  1. a head showing a timing of its cached EDID (block 0 or CEA);
+  2. a head still showing a timing of its original EDID, kept in the backup;
+  3. a head showing something else (VBIOS fallback): it goes to a record that
+     SNEDID has changed, whose new timing is the likely cause;
+  4. otherwise to the first record left without a head.
+
+A timing matches when active and total sizes are the same and the pixel clock
+is within 0.5%. The Used row prints the timing of the head of the record.
+
+Without #ID, set, raw and cea take the first record that has a head. The note
+"the monitor on screen may be ..." names another record, without a head, that
+could be the one shown: its timing matches that head, or SNEDID has changed it,
+or the head is in fallback and nothing tells the two apart, or no head is known
+at all.
+
+
+11. STRUCTURES AND REGISTERS
+----------------------------
+
+Source of each item:
+
+  [STD]     public standard (PCI, VGA, VESA EDID, CEA-861, HDMI)
+  [ENVY]    documented by the envytools project
+  [NOUV]    as used by the Linux nouveau driver
+  [RE]      found by reverse engineering; as far as I know not publicly
+            documented
+  [SNEDID]  format defined by SNEDID
+
+11.1 PCI configuration space [STD]
+
+  00h       vendor (low word) and device ID
+  04h       command: bit 0 = I/O space enable
+  08h       class code (bits 31-24 = 03h for a display card)
+  0Ch       header type: bit 23 = multifunction device
+  10h-24h   BAR0 to BAR5
+
+11.2 VGA [STD]
+
+  3C6h      PEL mask
+
+11.3 I/O window (BAR5) [ENVY]
+
+  +00h      read: signature 2469FDB9h; write: master enable
+  +04h      bit 0: data port enable
+  +08h      address of a BAR0 register
+  +0Ch      32-bit data of that register
+
+11.4 BAR0 registers [ENVY]
+
+  000000h           boot register: bits 28-20 = chip ID (e.g. 0A8h)
+  001700h           position of the PRAMIN window (VRAM address >> 16);
+                    SNEDID uses it as the VBIOS left it
+  700000h-7FFFFFh   PRAMIN, 1 MB window into video memory
+
+11.5 Head timing, armed state [NOUV]
+
+                           G80-GF11x      GF119-Pascal   Volta and later
+  chip ID                  below 0D0h     0D0h-13Fh      140h-1BFh
+  offset for head n        4 + n*540h     n*300h         8000h + n*400h (*)
+  vtotal | htotal          610AF8h        640414h        682064h
+  vsync end | hsync end    610B00h        640418h        682068h
+  vblank end | hblank end  610AE8h        64041Ch        68206Ch
+  vblank st. | hblank st.  610AF0h        640420h        682070h
+  pixel clock              610AD0h (kHz)  640450h (Hz)   68200Ch (Hz)
+
+  (*) Blackwell (1B0h and later): 8000h + n*800h
+
+  Register of head n = address + offset. The vertical value is in bits 31-16,
+  the horizontal one in bits 15-0. Active = blank start - blank end; sync
+  width = sync end + 1; front porch = total - blank start - 1. The clock is in
+  bits 21-0 up to GF11x and in bits 30-0 from Volta on. SNEDID does not read
+  the heads of chips 1C0h and later.
+
+11.6 VBIOS (shadow at C000h) [RE]
+
+  INT 10h or INT 6Dh vector in segment C000h: entry point of the VBIOS.
+
+  2E 8B 16 lo hi 83 C2 08 66 EF   mov dx,cs:[var] / add dx,8 / out dx,eax
+                                  [var] = I/O base used by the VBIOS
+
+11.7 KDASHARE heap [RE]
+
+It is found by its signature on a 16-byte boundary, in 7E0000h-7FFFFFh first,
+then in 700000h-7DFFFFh.
+
+  Header
+    +00h    "KDAS"
+    +04h    "HARE"
+    +08h    version (1800h in Kepler, Pascal, Turing and Ampere VBIOS images)
+    +0Ch    used bytes, header included
+    +10h    offset of the first record (usually 40h)
+    +1Ch    number of records (low word, at most 512)
+
+  Record
+    +00h    ID
+    +04h    size in bytes, header included (multiple of 4)
+    +08h    data
+
+  Heap size: 32768 bytes, never beyond 800000h.
+
+Records are contiguous: offset of the first one + sum of the sizes = used
+bytes. SNEDID accepts a heap only if this holds, with record sizes of 10h to
+10000h bytes. At boot the VBIOS appends records without checking +08h.
+
+11.8 EDID records [RE]
+
+One for each monitor the VBIOS has read. Record ID = C0h + I2C (DDC) port index
+of the output, as in the VBIOS DCB table. The EDID starts with
+00 FF FF FF FF FF FF 00 (usually at record+10h): block 0 at +0, the CEA
+extension, when stored, at +80h. SNEDID takes as EDID record one of at least
+88h bytes with that header.
+
+11.9 EDID block 0 and CEA-861 extension [STD]
+
+  Block 0
+    00h-07h   header
+    08h-0Fh   manufacturer, product code, serial number
+    12h-13h   EDID version and revision
+    23h-25h   established timings
+    26h-35h   standard timings
+    36h-7Dh   four 18-byte descriptors: detailed timings, monitor name (FCh),
+              range limits (FDh)
+    7Eh       number of extension blocks
+    7Fh       checksum (the 128 bytes add up to 0 modulo 256)
+
+  CEA-861 extension (EDID+80h)
+    00h       tag 02h
+    01h       revision
+    02h       offset d of the first detailed timing (0 = no detailed timings
+              and no data blocks)
+    03h       flags; low nibble = number of native timings
+    04h..d-1  data blocks: tag in bits 7-5, length in bits 4-0 of the first
+              byte. Tag 2: video codes. Tag 3: vendor block; HDMI (OUI
+              000C03h) has the maximum TMDS clock in byte 7, HDMI Forum
+              (C45DD8h) in byte 5, both in units of 5 MHz
+    d..       detailed timings, 18 bytes each
+    7Fh       checksum
+
+11.10 Detailed timing descriptor, 18 bytes (used by raw) [STD]
+
+  Byte    Content
+  0-1     pixel clock in units of 10 kHz, low byte first
+  2       horizontal active, low 8 bits
+  3       horizontal blanking, low 8 bits
+  4       high 4 bits: active (bits 7-4), blanking (bits 3-0)
+  5       vertical active, low 8 bits
+  6       vertical blanking, low 8 bits
+  7       high 4 bits: active (bits 7-4), blanking (bits 3-0)
+  8       horizontal front porch, low 8 bits
+  9       horizontal sync width, low 8 bits
+  10      vertical front porch (bits 7-4) and sync width (bits 3-0), low 4 bits
+  11      high 2 bits: h front porch (7-6), h sync (5-4), v front porch (3-2),
+          v sync (1-0)
+  12-13   image width and height in mm, low 8 bits
+  14      high 4 bits of width (7-4) and height (3-0)
+  15-16   horizontal and vertical border
+  17      flags: bit 7 = interlaced; bits 4-3 = 11 digital separate sync, then
+          bit 2 = vertical and bit 1 = horizontal sync positive
+          (1E = +H +V, 18 = -H -V)
+
+  Example, CEA 1920x1080 at 60 Hz:
+    02 3A 80 18 71 38 2D 40 58 2C 45 00 00 00 00 00 00 1E
+
+11.11 Backup record [SNEDID]
+
+    +00h    "SNBK"
+    +04h    110h
+    +08h    ID of the saved EDID record (0 = free slot)
+    +0Ch    EDID offset in that record (low word), length (high word)
+    +10h    original EDID, 256 bytes
+
+11.12 SNEDID.SAV [SNEDID]
+
+  "SNDB", then up to 8 entries of 264 bytes: record ID (4 bytes), EDID offset
+  and length (4 bytes, as above), EDID (256 bytes), low byte first. The file is
+  deleted when it has no entries left.
+
+
+12. KNOWN LIMITS
+----------------
+
+  * Beta software; the change is lost at reboot.
+  * Heads are matched to monitors by timing: two monitors running the same
+    timing cannot be told apart. Likewise, when a monitor rejects its new
+    timing and the native timing of another one equals the fallback (usually
+    1280x1024@60), the head is given to the latter. Use #ID in these cases.
+  * set cannot start from an interlaced timing.
+  * Turing and Ampere are untested; on chips 1C0h and later the head timing is
+    not read.
+  * The VBIOS limits of section 9 still apply.
+
+
+13. BUILDING FROM SOURCE
+------------------------
+
+  SNEDID.EXE    Open Watcom v2, 16-bit DOS, 386 or later:
+                  wcl -bt=dos SNEDID.C
+
+  PRAMIN.COM    Turbo Assembler:
+                  TASM PRAMIN.ASM /m /w2
+                  TLINK PRAMIN.OBJ /t
+
+
+14. SOURCES, LATEST VERSION AND DISCUSSION
+------------------------------------------
+
+Sources and latest version of SNEDID:
+
+  https://github.com/Marco-Pistella/SNEDID
+
+Discussion, results and beta testing (VOGONS):
+
+  https://www.vogons.org/viewtopic.php?t=113589
+
+Related projects:
+
+  X-VESA    https://github.com/Marco-Pistella/X-VESA
+  NEWAX     https://github.com/Marco-Pistella/NEWAX
+
+SNEDID comes from about 3 months and at least 60 hours of spare-time reverse
+engineering with Turbo Debugger. If everything works well it will be integrated
+into NEWAX. Bug reports, improvements and ideas are welcome on VOGONS or as
+GitHub issues; please also share the project on other DOS and retro forums. You
+can support it through GitHub Sponsors:
+
+  https://github.com/sponsors/Marco-Pistella
+
+
+15. DISCLAIMER, LEGAL NOTE AND LICENSE
+--------------------------------------
+
+15.1 Disclaimer
+
+This is beta software, provided "as is", without warranty of any kind. By
+testing it you accept that you use it entirely at your own risk, whether used
+properly or improperly, including any unexpected effect (black screen, crash,
+data loss, damage to hardware or monitor). To the maximum extent permitted by
+applicable law, I accept no liability.
+
+15.2 Reverse engineering: legal note
+
+SNEDID comes from my own analysis of the video BIOS of graphics cards I own. I
+have never decompiled it: I only traced it while it was running, with Turbo
+Debugger under DOS.
+
+  * EU: Art. 5(3) of Directive 2009/24/EC lets anyone entitled to use a program
+    observe, study and test how it works, while running it, to determine the
+    ideas and principles behind it, without the rightholder's permission.
+    Contract terms that forbid this are void (Art. 8). The EU Court of Justice
+    (C-406/10, SAS v WPL) ruled that a program's functionality and the format
+    of its data files are not protected by copyright.
+  * Italy: the corresponding rule is Article 64-ter, paragraph 3, of Law
+    633/1941.
+  * I am not an Nvidia employee and I don't know any current or former Nvidia
+    employee; I have not signed any Nvidia NDA; I don't have any Nvidia
+    confidential documentation; and to access the VBIOS of my cards I did not
+    have to accept any licence agreement (EULA) limiting or forbidding reverse
+    engineering.
+
+No VBIOS code or ROM images are distributed, only a description of how things
+work and my own code. NVIDIA and GeForce are trademarks of NVIDIA Corporation;
+this project is not affiliated with or endorsed by NVIDIA.
+
+15.3 License
+
+MIT License - Copyright (c) 2026 Marco Pistella. See the LICENSE file.

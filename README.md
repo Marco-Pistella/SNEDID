@@ -1,6 +1,6 @@
 # SNEDID - SetNvidiaEDID
 
-**Change the display timing Nvidia G80 and newer cards use in DOS** (resolution, refresh rate, blanking), without flashing anything. Current version: V9, beta.
+**Change the display timing Nvidia G80 and newer cards use in DOS** (resolution, refresh rate, blanking), without flashing anything. Current version: V10, beta.
 
 **Discussion, results and beta testing:** [VOGONS thread][vogons]
 
@@ -13,7 +13,7 @@ SNEDID edits that copy, so the VBIOS uses your timing at the next mode change, w
 - Nothing is flashed: the change lives in video memory and disappears at reboot.
 - The original EDID is saved first and can be restored.
 - It can remove the CEA extension from that copy, or add one when it is missing.
-- It handles several monitors and checks the new timing against what the monitor says it supports.
+- It handles several monitors (by default it changes the one on screen) and checks the new timing against what the monitor says it supports.
 
 ## Requirements
 
@@ -27,6 +27,8 @@ SNEDID edits that copy, so the VBIOS uses your timing at the next mode change, w
 |---|---|
 | `SNEDID.EXE` | the program |
 | `SNEDID.C` | source (Open Watcom: `wcl -bt=dos SNEDID.C`) |
+| `SNEDID.TXT` | full documentation |
+| `WHATSNEW.TXT` | what changes in each version |
 | `PRAMIN.COM` | dumps the 1 MB PRAMIN window, for bug reports |
 | `PRAMIN.ASM` | source (`TASM PRAMIN.ASM`, then `TLINK /t PRAMIN.OBJ`) |
 
@@ -40,13 +42,17 @@ SNEDID cea=[#ID,]off|on
 SNEDID reset [#ID]
 ```
 
-- `show` lists every monitor EDID the VBIOS keeps, its backup, and whether the timing on screen uses it.
+- `show` lists every monitor EDID the VBIOS keeps, its backup, the timing on screen (the "Used" row) and whether it comes from the DTD.
 - `set` builds a new timing keeping the blanking times and centering of the monitor's own one (`B` scales the blanking, in percent).
 - `raw` writes the 18 bytes of a detailed timing descriptor.
 - `cea` removes the CEA extension or adds a minimal one.
 - `reset` puts everything back.
 
-`#ID` selects a monitor, as listed by `show`. After any change, switch video mode (for example `MODE CO80`) and check with `SNEDID show`.
+Without `#ID`, `set`, `raw` and `cea` work on the monitor that is on screen: the first record whose "Screen" line in `show` names a head (the first EDID record, if none does). `reset` without `#ID` restores all the backups.
+
+`#ID` selects a monitor, as listed by `show`. SNEDID tells which monitor a head is showing from its timing, so with several monitors it cannot always be sure (same timing, or a fallback): `set`, `raw` and `cea` then print a note, and `#ID` settles it.
+
+After any change, switch video mode (for example `MODE CO80`) and check with `SNEDID show`.
 
 ## VBIOS pixel clock limits
 
@@ -95,7 +101,7 @@ Since the VBIOS looks at the cached EDID, SNEDID should also be able to move the
    SNEDID set=1920,1080,50
    ```
    (about 120 MHz, below every limit; if your monitor doesn't go below 56 Hz, use 56). Keep any other timing below your card's limit: SNEDID shows the clock in the Bandwidth column. Then change video mode (MODE CO80, or start a game), run SNEDID show again and report:
-   - the "Screen" line of SNEDID show: the DTD is in use, still the original one, or a fallback (then the "Used" row shows what is on screen);
+   - the "Screen" line of SNEDID show (the DTD is in use, still the original one, or a fallback) and the "Used" row, which is what is on screen;
    - what the monitor's OSD shows: **works / doesn't work**;
    - the frequencies measured by X-VESA: select a mode, press ENTER, then 4 "Detect scan timings".
 4. If the table above applies to your card, also try SNEDID cea=on or cea=off, change the video mode and report what SNEDID show says.
@@ -169,7 +175,7 @@ Records are contiguous: first offset + sum of all sizes = used bytes. At boot th
 If it doesn't fit, the backup goes to SNEDID.SAV in the program's folder. reset restores the EDID and removes the backup.
 cea=off clears the extension count (byte 126 of block 0) and the extension block. cea=on writes a minimal CEA-861 revision 3 block (no data blocks, one detailed timing copied from block 0), sets byte 126 and, if needed, raises the EDID revision to 1.3.
 
-**8. What is on screen.** The display engine holds the timing of each head in its armed state. SNEDID show reads it and says whether the DTD is in use; in fallback it prints the timing actually used:
+**8. What is on screen.** The display engine holds the timing of each head in its armed state. SNEDID show reads it, prints it in the "Used" row and says whether the DTD is in use:
 ```
                              G80 to GF11x   GF119 to Pascal  Volta and later
 offset for head n            4 + n*540h     n*300h           8000h + n*400h (*)
@@ -180,6 +186,7 @@ vblank start | hblank start  610AF0h        640420h          682070h
 pixel clock                  610AD0h (kHz)  640450h (Hz)     68200Ch (Hz)
 (*) Blackwell: 8000h + n*800h
 ```
+Heads are then matched to the EDID records: first by a cached timing, then by an original one from a backup. A head showing something else (fallback) goes to a record SNEDID has changed, if there is one, otherwise to the first record left without a head.
 
 ## Disclaimer
 
